@@ -10,7 +10,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8080
 
-RUN addgroup -g 10001 -S appgroup && \
+RUN apk update && \
+    apk upgrade --no-cache && \
+    addgroup -g 10001 -S appgroup && \
     adduser -u 10001 -S appuser -G appgroup
 
 WORKDIR /app
