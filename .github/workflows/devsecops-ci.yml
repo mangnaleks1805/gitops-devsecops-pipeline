@@ -1,0 +1,87 @@
+name: DevSecOps CI & GitOps Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  test-and-quality:
+    name: Unit Tests & SonarQube Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python -m unittest discover -s app -p "test_*.py" -v
+
+      - name: SonarQube Scan (when SONAR_TOKEN is configured)
+        if: ${{ secrets.SONAR_TOKEN != '' && vars.SONAR_HOST_URL != '' }}
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+  build-and-scan:
+    name: Docker Build & Trivy Security Scan
+    needs: test-and-quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app
+          file: ./app/Dockerfile
+          load: true
+          tags: orders-api:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run Trivy Vulnerability Scanner
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: orders-api:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Configure AWS Credentials & Push to ECR (when AWS_ROLE_ARN is set)
+        if: ${{ github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-south-1
+
+      - name: Push image to ECR & update GitOps Helm tag
+        if: ${{ github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.ECR_REGISTRY != '' }}
+        run: |
+          aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
+          IMAGE_TAG="${GITHUB_SHA::7}"
+          docker tag "orders-api:${GITHUB_SHA}" "${{ vars.ECR_REGISTRY }}/orders-api:${IMAGE_TAG}"
+          docker push "${{ vars.ECR_REGISTRY }}/orders-api:${IMAGE_TAG}"
+          sed -i "s/tag: \".*\"/tag: \"${IMAGE_TAG}\"/" helm/microservice/values.yaml
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add helm/microservice/values.yaml
+          git commit -m "chore(gitops): bump orders-api image tag to ${IMAGE_TAG} [skip ci]"
+          git push
