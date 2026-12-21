@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-quality:
-    name: Unit Tests & SonarQube Scan
+    name: Unit Tests, Helm Lint & SonarQube
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -28,9 +28,15 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s app -p "test_*.py" -v
 
-      - name: SonarQube Scan (when SONAR_TOKEN is configured)
-        if: ${{ secrets.SONAR_TOKEN != '' && vars.SONAR_HOST_URL != '' }}
-        uses: SonarSource/sonarqube-scan-action@v4
+      - name: Setup Helm & Lint Chart
+        uses: azure/setup-helm@v4
+
+      - name: Helm lint
+        run: helm lint helm/microservice
+
+      - name: SonarQube Scan (when SONAR_HOST_URL variable is set)
+        if: vars.SONAR_HOST_URL != ''
+        uses: SonarSource/sonarqube-scan-action@v9.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
@@ -57,7 +63,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Run Trivy Vulnerability Scanner
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: orders-api:${{ github.sha }}
           format: table
@@ -65,15 +71,15 @@ jobs:
           ignore-unfixed: true
           severity: CRITICAL,HIGH
 
-      - name: Configure AWS Credentials & Push to ECR (when AWS_ROLE_ARN is set)
-        if: ${{ github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' }}
+      - name: Configure AWS Credentials (when AWS_ROLE_ARN is set)
+        if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-south-1
 
       - name: Push image to ECR & update GitOps Helm tag
-        if: ${{ github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.ECR_REGISTRY != '' }}
+        if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.ECR_REGISTRY != ''
         run: |
           aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
           IMAGE_TAG="${GITHUB_SHA::7}"
