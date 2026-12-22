@@ -8,13 +8,13 @@ Minimal CI/CD and Kubernetes delivery project for a Python HTTP microservice (`o
 Push / PR -> CI (.github/workflows/devsecops-ci.yml): unit+HTTP tests -> helm lint -> Docker build -> /healthz smoke test -> Trivy gate
 Manual dispatch -> Publish (.github/workflows/publish-ghcr.yml): rebuilds from commit -> re-runs tests, /healthz smoke test & Trivy -> pushes ghcr.io/mangnaleks1805/orders-api:sha-<commit>
 Phase A (Local now) -> kind load distinct tags (v1 -> v2) -> helm upgrade/rollback on kind-devops-test
-Phase B (After push + publish) -> Argo CD syncs remote main -> Git revert + push for rollback
+Phase B (GitOps now verified) -> Argo CD syncs remote main -> Git revert + push for rollback
 ```
 
 ## Status (Tested vs. Untested)
 
 * **Verified locally (22 Dec 2026):** 5 app tests, Helm lint/render, static checks, Docker builds, Trivy image scan (0 HIGH/CRITICAL), kind deployment, and Helm upgrade/rollback. The service returned healthy versions 1.0.0 -> 2.0.0 -> 1.0.0.
-* **Untested:** Argo CD sync/rollback, GitOps reconciliation after an image version change.
+* **Verified GitOps (22 Dec 2026):** GitHub Actions CI and two [GHCR publish runs](https://github.com/mangnaleks1805/gitops-devsecops-pipeline/actions/workflows/publish-ghcr.yml) passed. Argo CD auto-synced the first public SHA-tagged image, upgraded to the second, then reverted to the first after a Git revert. Each deployment was Synced/Healthy and the HTTP version matched. [Upgrade commit](https://github.com/mangnaleks1805/gitops-devsecops-pipeline/commit/bb2b9619adfa968bffc6d8b1ab157680ea647fb7) | [Rollback commit](https://github.com/mangnaleks1805/gitops-devsecops-pipeline/commit/4fd4a7bf105435c28f79b6e07c05451c0ed15e4f).
 * **Important notes:**
   * `publish-ghcr.yml` is a manual (`workflow_dispatch`) rebuild from the checked-out commit—it does **not** promote CI's built artifact across workflows, though it tests, smoke-tests, and Trivy-scans the exact image before pushing.
   * GHCR image publishing passed; the SHA-tagged image was pulled without credentials.
@@ -57,17 +57,18 @@ Phase B (After push + publish) -> Argo CD syncs remote main -> Git revert + push
    kind delete cluster --name devops-test
    ```
 
-## Phase B: Argo CD GitOps Sync & Rollback (After Push + Verified GHCR Image)
+## Phase B: Argo CD GitOps Sync & Rollback
 
-`argocd/application.yaml` tracks remote `main`. Only run this after these edits are pushed to `origin/main` and you have published a reachable immutable image tag (e.g., `sha-<7+>` via `publish-ghcr.yml`, with verified pull access from the cluster):
+`argocd/application.yaml` tracks remote `main`. The default chart points to a verified public GHCR image. Create a fresh disposable cluster, or uninstall the Phase A Helm release before managing it with Argo CD.
 
-1. Install Argo CD in the disposable `kind-devops-test` context:
+1. Create a fresh disposable cluster and install Argo CD:
    ```bash
+   kind create cluster --name devops-test
    kubectl --context kind-devops-test create namespace argocd
    kubectl --context kind-devops-test apply --server-side -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
    kubectl --context kind-devops-test wait --for=condition=available --timeout=180s deployment/argocd-server -n argocd
    ```
-2. Set `image.tag` in `helm/microservice/values.yaml` to the verified published immutable tag (`sha-<commit>`), commit/push to `main`, and apply the Argo CD `Application`:
+2. Apply the Argo CD Application using the already published image tag in values.yaml:
    ```bash
    kubectl --context kind-devops-test apply -f argocd/application.yaml
    kubectl --context kind-devops-test get application orders-api -n argocd
