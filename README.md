@@ -14,10 +14,10 @@ Phase B (After push + publish) -> Argo CD syncs remote main -> Git revert + push
 ## Status (Tested vs. Untested)
 
 * **Verified locally (22 Dec 2026):** 5 app tests, Helm lint/render, static checks, Docker builds, Trivy image scan (0 HIGH/CRITICAL), kind deployment, and Helm upgrade/rollback. The service returned healthy versions 1.0.0 -> 2.0.0 -> 1.0.0.
-* **Untested:** Argo CD sync/rollback, revised GitHub Actions workflows, and GHCR publish/pull (remote main is unchanged until the local changes are published).
+* **Untested:** Argo CD sync/rollback, GitOps reconciliation after an image version change.
 * **Important notes:**
   * `publish-ghcr.yml` is a manual (`workflow_dispatch`) rebuild from the checked-out commit—it does **not** promote CI's built artifact across workflows, though it tests, smoke-tests, and Trivy-scans the exact image before pushing.
-  * No image has been published to `ghcr.io/mangnaleks1805/orders-api` yet.
+  * GHCR image publishing passed; the SHA-tagged image was pulled without credentials.
 
 ## Phase A: Local Helm Testing Now (No Push or GHCR Needed)
 
@@ -64,7 +64,7 @@ Phase B (After push + publish) -> Argo CD syncs remote main -> Git revert + push
 1. Install Argo CD in the disposable `kind-devops-test` context:
    ```bash
    kubectl --context kind-devops-test create namespace argocd
-   kubectl --context kind-devops-test apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+   kubectl --context kind-devops-test apply --server-side -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
    kubectl --context kind-devops-test wait --for=condition=available --timeout=180s deployment/argocd-server -n argocd
    ```
 2. Set `image.tag` in `helm/microservice/values.yaml` to the verified published immutable tag (`sha-<commit>`), commit/push to `main`, and apply the Argo CD `Application`:
@@ -77,6 +77,6 @@ Phase B (After push + publish) -> Argo CD syncs remote main -> Git revert + push
 
 ## Troubleshooting
 
-* **`Set image.tag to an immutable SHA tag`:** Expected when rendering `values.yaml` alone (`image.tag` is empty until published). Pass `-f helm/microservice/values-local.yaml` for local `kind`.
+* **`Set image.tag to an immutable SHA tag`:** Set a published tag in values.yaml, or pass local values. Pass `-f helm/microservice/values-local.yaml` for local `kind`.
 * **`ImagePullBackOff` on `kind`:** Confirm `kind load docker-image orders-api:v1 --name devops-test` ran for local testing, or verify GHCR package pull access for remote tags.
 * **Trivy exits `1`:** Rebuild without cache (`docker build --no-cache`) to pick up patched Alpine packages.

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: microservice
-description: Production-hardened Helm chart for GitOps microservice delivery
+description: Minimal Helm chart for GitOps microservice delivery
 type: application
 version: 0.1.0
 appVersion: "1.0.0"
