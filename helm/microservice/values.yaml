@@ -6,7 +6,7 @@ image:
   repository: ghcr.io/mangnaleks1805/orders-api
   pullPolicy: IfNotPresent
   # Verified public image built and scanned by the publish workflow.
-  tag: "sha-81cfed085001a7f7f5d812e74bdd09a45f9ab3ca"
+  tag: "sha-8bd2e90ba9c6dc712316e7bafda0be1c4283f173"
 
 service:
   type: ClusterIP
