@@ -3,10 +3,8 @@ kind: Application
 metadata:
   name: orders-api
   namespace: argocd
-  finalizers:
-    - resources-finalizer.argocd.argoproj.io
 spec:
-  project: production-apps
+  project: default
   source:
     repoURL: https://github.com/mangnaleks1805/gitops-devsecops-pipeline.git
     targetRevision: main
@@ -14,6 +12,7 @@ spec:
     helm:
       valueFiles:
         - values.yaml
+        # For local kind without GHCR, include values-local.yaml or set image.repository/tag via ArgoCD parameters.
   destination:
     server: https://kubernetes.default.svc
     namespace: orders

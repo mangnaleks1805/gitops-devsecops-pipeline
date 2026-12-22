@@ -1,0 +1,8 @@
+# Local kind fallback values (used after: kind load docker-image orders-api:v1 --name devops-test)
+# Override tag via --set image.tag=v2 to demonstrate an immutable version upgrade.
+replicaCount: 1
+
+image:
+  repository: orders-api
+  pullPolicy: Never
+  tag: "v1"

@@ -1,4 +1,4 @@
-name: DevSecOps CI & GitOps Release
+name: CI (Test, Helm Lint, Docker Build & Trivy Gate)
 
 on:
   pull_request:
@@ -7,47 +7,31 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  test-and-quality:
-    name: Unit Tests, Helm Lint & SonarQube
+  ci:
+    name: Test, Lint, Build & Security Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Run unit tests
+      - name: Run unit and HTTP endpoint tests
         run: python -m unittest discover -s app -p "test_*.py" -v
 
-      - name: Setup Helm & Lint Chart
+      - name: Setup Helm
         uses: azure/setup-helm@v4
 
-      - name: Helm lint
-        run: helm lint helm/microservice
-
-      - name: SonarQube Scan (when SONAR_HOST_URL variable is set)
-        if: vars.SONAR_HOST_URL != ''
-        uses: SonarSource/sonarqube-scan-action@v9.0.0
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
-
-  build-and-scan:
-    name: Docker Build & Trivy Security Scan
-    needs: test-and-quality
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Lint and render Helm chart (local fallback values)
+        run: |
+          helm lint helm/microservice -f helm/microservice/values-local.yaml
+          helm template orders-api helm/microservice -f helm/microservice/values-local.yaml > /dev/null
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -62,6 +46,13 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Smoke-test container /healthz endpoint
+        run: |
+          docker run -d --name smoke -p 18080:8080 orders-api:${{ github.sha }}
+          trap 'docker rm -f smoke' EXIT
+          sleep 2
+          curl -fsS http://127.0.0.1:18080/healthz
+
       - name: Run Trivy Vulnerability Scanner
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -70,24 +61,3 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
-
-      - name: Configure AWS Credentials (when AWS_ROLE_ARN is set)
-        if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ap-south-1
-
-      - name: Push image to ECR & update GitOps Helm tag
-        if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != '' && vars.ECR_REGISTRY != ''
-        run: |
-          aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
-          IMAGE_TAG="${GITHUB_SHA::7}"
-          docker tag "orders-api:${GITHUB_SHA}" "${{ vars.ECR_REGISTRY }}/orders-api:${IMAGE_TAG}"
-          docker push "${{ vars.ECR_REGISTRY }}/orders-api:${IMAGE_TAG}"
-          sed -i "s/tag: \".*\"/tag: \"${IMAGE_TAG}\"/" helm/microservice/values.yaml
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add helm/microservice/values.yaml
-          git commit -m "chore(gitops): bump orders-api image tag to ${IMAGE_TAG} [skip ci]"
-          git push

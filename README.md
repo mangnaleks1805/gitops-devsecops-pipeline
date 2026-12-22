@@ -1,59 +1,82 @@
-# GitOps DevSecOps Pipeline (GitHub Actions + SonarQube + Trivy + Helm + ArgoCD)
+# GitOps DevSecOps Pipeline
 
-End-to-end **CI/CD & GitOps** reference pipeline demonstrating automated testing, static code analysis (**SonarQube**), hardened multi-stage container builds (**Docker**), container vulnerability scanning (**Trivy**), **Helm** chart packaging, and declarative Kubernetes delivery (**ArgoCD**).
+Minimal CI/CD and Kubernetes delivery project for a Python HTTP microservice (`orders-api`).
 
-## Pipeline & GitOps Architecture
-
-```mermaid
-flowchart LR
-    Dev["Developer Push / PR"] --> GHA["GitHub Actions CI"]
-    GHA --> Test["Unit Tests"]
-    Test --> Sonar["SonarQube Quality Gate"]
-    Sonar --> Build["Multi-Stage Non-Root Docker Build"]
-    Build --> Trivy["Trivy Image Vulnerability Scan"]
-    Trivy --> ECR["Push Image to AWS ECR"]
-    ECR --> Bump["Update Helm values.yaml Image Tag"]
-    Bump --> Argo["ArgoCD Auto-Sync (Prune + Self-Heal)"]
-    Argo --> EKS["Kubernetes (EKS / AKS) + HPA + PDB"]
-```
-
-## Repository Structure
+## Architecture
 
 ```text
-.
-├── .github/workflows/
-│   └── devsecops-ci.yml         # Test -> SonarQube -> Docker -> Trivy -> ECR -> Helm bump
-├── app/
-│   ├── app.py                   # Lightweight Python service (/healthz, /readyz, /metrics)
-│   ├── test_app.py              # Unit tests
-│   └── Dockerfile               # Multi-stage Alpine build running as non-root user
-├── argocd/
-│   ├── appproject.yaml          # ArgoCD AppProject RBAC boundary
-│   └── application.yaml         # ArgoCD GitOps Application (auto-prune & self-heal)
-├── helm/microservice/
-│   ├── Chart.yaml
-│   ├── values.yaml
-│   └── templates/               # Deployment, Service, HPA, PDB, Ingress
-└── sonar-project.properties     # SonarQube configuration
+Push / PR -> CI (.github/workflows/devsecops-ci.yml): unit+HTTP tests -> helm lint -> Docker build -> /healthz smoke test -> Trivy gate
+Manual dispatch -> Publish (.github/workflows/publish-ghcr.yml): rebuilds from commit -> re-runs tests, /healthz smoke test & Trivy -> pushes ghcr.io/mangnaleks1805/orders-api:sha-<commit>
+Phase A (Local now) -> kind load distinct tags (v1 -> v2) -> helm upgrade/rollback on kind-devops-test
+Phase B (After push + publish) -> Argo CD syncs remote main -> Git revert + push for rollback
 ```
 
-## Security & Reliability Highlights
+## Status (Tested vs. Untested)
 
-* **Container Hardening**: Multi-stage `python:3.12-alpine` image running as non-root UID `10001` with `readOnlyRootFilesystem: true`, dropped Linux capabilities (`ALL`), and `allowPrivilegeEscalation: false`.
-* **Shift-Left Security**: `SonarQube` code quality checks + `Trivy` CVE scanning (`HIGH,CRITICAL`) prior to registry push.
-* **High Availability**: Kubernetes `HorizontalPodAutoscaler` (CPU/Memory), `PodDisruptionBudget` (`minAvailable: 1`), and separate `livenessProbe` / `readinessProbe` endpoints.
-* **GitOps Drift Prevention**: `ArgoCD` configured with `selfHeal: true` and `prune: true` so cluster state stays strictly synced to Git.
+* **Verified locally (22 Dec 2026):** 5 app tests, Helm lint/render, static checks, Docker builds, Trivy image scan (0 HIGH/CRITICAL), kind deployment, and Helm upgrade/rollback. The service returned healthy versions 1.0.0 -> 2.0.0 -> 1.0.0.
+* **Untested:** Argo CD sync/rollback, revised GitHub Actions workflows, and GHCR publish/pull (remote main is unchanged until the local changes are published).
+* **Important notes:**
+  * `publish-ghcr.yml` is a manual (`workflow_dispatch`) rebuild from the checked-out commit—it does **not** promote CI's built artifact across workflows, though it tests, smoke-tests, and Trivy-scans the exact image before pushing.
+  * No image has been published to `ghcr.io/mangnaleks1805/orders-api` yet.
 
-## Local Verification
+## Phase A: Local Helm Testing Now (No Push or GHCR Needed)
 
-```bash
-# Run unit tests
-python -m unittest discover -s app -p "test_*.py" -v
+1. Run offline tests and lint:
+   ```bash
+   python -m unittest discover -s app -p "test_*.py" -v
+   helm lint helm/microservice -f helm/microservice/values-local.yaml
+   ```
+2. Create a disposable local cluster and deploy **`v1`**, then upgrade to **`v2`** and roll back (distinct tags avoid overwriting a single tag):
+   ```bash
+   kind create cluster --name devops-test
+   docker build -t orders-api:v1 -f app/Dockerfile app/
+   kind load docker-image orders-api:v1 --name devops-test
 
-# Build & run container locally
-docker build -t devsecops-service:local -f app/Dockerfile app/
-docker run --rm -p 8080:8080 devsecops-service:local
+   helm upgrade --install orders-api helm/microservice \
+     --kube-context kind-devops-test -n orders --create-namespace \
+     -f helm/microservice/values-local.yaml
+   kubectl --context kind-devops-test rollout status deployment/orders-api -n orders
 
-# Lint Helm chart (if helm is installed)
-helm lint helm/microservice
-```
+   # Build and roll out v2, then roll back to v1
+   docker build --build-arg APP_VERSION=2.0.0 -t orders-api:v2 -f app/Dockerfile app/
+   kind load docker-image orders-api:v2 --name devops-test
+   helm upgrade orders-api helm/microservice \
+     --kube-context kind-devops-test -n orders \
+     -f helm/microservice/values-local.yaml --set image.tag=v2
+   kubectl --context kind-devops-test rollout status deployment/orders-api -n orders
+
+   # Verify HTTP /healthz (leave port-forward running in another terminal)
+   kubectl --context kind-devops-test port-forward -n orders svc/orders-api 8080:80
+   curl -fsS http://127.0.0.1:8080/healthz
+
+   # Roll back Helm release to revision 1 (v1)
+   helm rollback orders-api 1 --kube-context kind-devops-test -n orders
+   ```
+3. Clean up only the disposable cluster when finished:
+   ```bash
+   kind delete cluster --name devops-test
+   ```
+
+## Phase B: Argo CD GitOps Sync & Rollback (After Push + Verified GHCR Image)
+
+`argocd/application.yaml` tracks remote `main`. Only run this after these edits are pushed to `origin/main` and you have published a reachable immutable image tag (e.g., `sha-<7+>` via `publish-ghcr.yml`, with verified pull access from the cluster):
+
+1. Install Argo CD in the disposable `kind-devops-test` context:
+   ```bash
+   kubectl --context kind-devops-test create namespace argocd
+   kubectl --context kind-devops-test apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+   kubectl --context kind-devops-test wait --for=condition=available --timeout=180s deployment/argocd-server -n argocd
+   ```
+2. Set `image.tag` in `helm/microservice/values.yaml` to the verified published immutable tag (`sha-<commit>`), commit/push to `main`, and apply the Argo CD `Application`:
+   ```bash
+   kubectl --context kind-devops-test apply -f argocd/application.yaml
+   kubectl --context kind-devops-test get application orders-api -n argocd
+   kubectl --context kind-devops-test rollout status deployment/orders-api -n orders
+   ```
+3. **GitOps Rollback:** Update `image.tag` to a second published SHA tag and push to see Argo CD auto-sync; to roll back declaratively, revert the tag commit (`git revert <commit> && git push origin main`) and confirm Argo CD syncs `orders-api` back to the prior revision.
+
+## Troubleshooting
+
+* **`Set image.tag to an immutable SHA tag`:** Expected when rendering `values.yaml` alone (`image.tag` is empty until published). Pass `-f helm/microservice/values-local.yaml` for local `kind`.
+* **`ImagePullBackOff` on `kind`:** Confirm `kind load docker-image orders-api:v1 --name devops-test` ran for local testing, or verify GHCR package pull access for remote tags.
+* **Trivy exits `1`:** Rebuild without cache (`docker build --no-cache`) to pick up patched Alpine packages.
